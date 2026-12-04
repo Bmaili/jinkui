@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_GEN, estimateBits, generatePassword, randomInt, strengthLabel } from '../src/core/generator'
 import { exportCsv, importCsv, parseCsv, toCsv } from '../src/core/csv'
-import { initialOf, searchItems, sortItems } from '../src/core/search'
+import { expandSearchWord, initialOf, searchItems, sortItems } from '../src/core/search'
 import type { Item } from '../src/core/item'
-import { createItem, emptyVault, liveItems, type VaultState } from '../src/core/vault'
+import { createFolder, createItem, deleteFolder, emptyVault, liveItems, type VaultState } from '../src/core/vault'
 
 describe('密码生成器', () => {
   it('长度、字符种类都满足，每种至少一个', () => {
@@ -90,6 +90,64 @@ describe('搜索', () => {
     expect(searchItems(all, 'xyz')).toEqual([])
     expect(initialOf(' github')).toBe('G')
     expect(initialOf('招商')).toBe('招')
+  })
+
+  it('中英文常见品牌同义词搜索（含前缀），并按直接命中 > 同义词命中排序', () => {
+    let v = emptyVault()
+    const put = (c: Parameters<typeof createItem>[1]) => (v = createItem(v, c, { device: 'A' }).state)
+    put({ type: 'login', title: 'Google 主号', username: 'main' })
+    put({ type: 'login', title: '谷歌账号1', username: 'acc1' })
+    put({ type: 'login', title: '谷歌账号2', username: 'acc2' })
+    put({ type: 'login', title: '备用邮箱', username: 'bob@gmail.com' })
+    put({ type: 'login', title: '小号', username: 'u', apps: ['com.google.android.gm'] })
+    put({ type: 'login', title: '微软账户', username: 'ms' })
+
+    const all = liveItems(v)
+    // 搜 google：标题字面命中(Google 主号) > 标题同义词(谷歌账号1/2) > 其他字段字面命中(包名含 google) > 其他字段同义词(gmail)
+    expect(searchItems(all, 'google').map((i) => i.title)).toEqual(['Google 主号', '谷歌账号1', '谷歌账号2', '小号', '备用邮箱'])
+    // 前缀搜 goog 也能带出中文谷歌账号
+    expect(searchItems(all, 'goog').map((i) => i.title)).toEqual(['Google 主号', '谷歌账号1', '谷歌账号2', '小号', '备用邮箱'])
+    // 搜 谷歌 同样能找到英文 Google、gmail 和关联包名（后两条均通过同义词命中非标题字段，按拼音排序）
+    expect(searchItems(all, '谷歌').map((i) => i.title)).toEqual(['谷歌账号1', '谷歌账号2', 'Google 主号', '备用邮箱', '小号'])
+    // 组合词精准过滤
+    expect(searchItems(all, 'google 2').map((i) => i.title)).toEqual(['谷歌账号2'])
+    // 太短的前缀不误展开
+    expect(expandSearchWord('g')).toEqual([])
+    expect(expandSearchWord('go')).toEqual([])
+  })
+
+  it('支持按目录名与 app 包名搜索，已删除目录不命中', () => {
+    let v = emptyVault()
+    const f1 = createFolder(v, '银行卡', { device: 'A' })
+    v = f1.state
+    const f2 = createFolder(v, '废弃目录', { device: 'A' })
+    v = f2.state
+    v = createItem(v, { type: 'login', title: '工资卡', folder: f1.id }, { device: 'A' }).state
+    v = createItem(v, { type: 'login', title: '老账号', folder: f2.id }, { device: 'A' }).state
+    v = createItem(v, { type: 'login', title: '购物', apps: ['com.taobao.taobao'] }, { device: 'A' }).state
+    v = deleteFolder(v, f2.id, { device: 'A' })
+
+    const all = liveItems(v)
+    expect(searchItems(all, '银行卡', v.folders).map((i) => i.title)).toEqual(['工资卡'])
+    expect(searchItems(all, '废弃目录', v.folders)).toEqual([])
+    expect(searchItems(all, 'taobao', v.folders).map((i) => i.title)).toEqual(['购物'])
+    expect(searchItems(all, '淘宝', v.folders).map((i) => i.title)).toEqual(['购物'])
+  })
+
+  it('短缩写同义词按边界匹配，防止误命中无关条目', () => {
+    let v = emptyVault()
+    const put = (c: Parameters<typeof createItem>[1]) => (v = createItem(v, c, { device: 'A' }).state)
+    put({ type: 'login', title: '路由器后台', username: 'admin' })
+    put({ type: 'login', title: 'PHP 社区', urls: ['https://php.net'] })
+    put({ type: 'login', title: '普通网站', username: '13816300000' })
+    put({ type: 'login', title: 'Mi 官网', urls: ['https://mi.com'] })
+    put({ type: 'login', title: 'HP 打印机', urls: ['https://hp.com'] })
+    put({ type: 'login', title: '老邮箱', username: 'alice@163.com' })
+
+    const all = liveItems(v)
+    expect(searchItems(all, '小米').map((i) => i.title)).toEqual(['Mi 官网'])
+    expect(searchItems(all, '惠普').map((i) => i.title)).toEqual(['HP 打印机'])
+    expect(searchItems(all, '网易').map((i) => i.title)).toEqual(['老邮箱'])
   })
 })
 

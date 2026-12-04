@@ -56,7 +56,7 @@ function setSort(m: SortMode) {
 
 /** 搜索时查全部目录、按相关度排；不搜索时按选中的目录筛选、按这个目录的排序方式 */
 const items = computed(() => {
-  if (searching.value) return searchItems(all.value, q.value)
+  if (searching.value) return searchItems(all.value, q.value, vault.value.folders)
   const pool = sel.value === 'all' ? all.value : all.value.filter((it) => placeOf(it) === sel.value)
   return sortItems(pool, sortMode.value, usedAt.value)
 })

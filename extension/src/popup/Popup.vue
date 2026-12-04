@@ -327,7 +327,7 @@ const suggested = computed(() => {
   const ids = st.value?.suggested ?? []
   return ids.map((id) => items.value.find((i) => i.id === id)).filter((i): i is Item => !!i)
 })
-const shown = computed(() => (q.value.trim() ? searchItems(items.value, q.value) : sortItems(items.value, 'name')))
+const shown = computed(() => (q.value.trim() ? searchItems(items.value, q.value, folderMap.value) : sortItems(items.value, 'name')))
 
 function open(it: Item) {
   current.value = it

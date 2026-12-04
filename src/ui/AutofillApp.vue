@@ -63,7 +63,7 @@ const sortMode = computed<SortMode>(() => {
 })
 
 const others = computed(() => {
-  if (q.value.trim()) return searchItems(logins.value, q.value)
+  if (q.value.trim()) return searchItems(logins.value, q.value, vault.value.folders)
   const s = new Set(suggested.value.map((i) => i.id))
   const pool = logins.value.filter((i) => !s.has(i.id) && (sel.value === 'all' || placeOf(i) === sel.value))
   return sortItems(pool, sortMode.value, usedAt.value)

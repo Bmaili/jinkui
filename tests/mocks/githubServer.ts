@@ -37,11 +37,12 @@ export async function startGitHubMock(opts: { owner: string; repo: string; token
     for await (const c of req) chunks.push(c as Buffer)
     const raw = Buffer.concat(chunks)
     const body = raw.length ? JSON.parse(raw.toString()) : null
-    // 端到端测试里浏览器直接访问：允许跨域
+    // 端到端测试里浏览器直接访问：允许跨域；GET 响应模拟 GitHub REST API 的 60 秒缓存头，确保扩展正确绕过缓存
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Accept, Content-Type, X-GitHub-Api-Version')
     res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, DELETE, OPTIONS')
     res.setHeader('Access-Control-Expose-Headers', 'GitHub-Authentication-Token-Expiration')
+    if (req.method === 'GET') res.setHeader('Cache-Control', 'private, max-age=60, s-maxage=60')
     if (mock.tokenExpiry) res.setHeader('GitHub-Authentication-Token-Expiration', mock.tokenExpiry)
     if (req.method === 'OPTIONS') return void res.writeHead(204).end()
     const send = (status: number, data?: unknown) =>

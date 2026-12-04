@@ -35,6 +35,9 @@ export const fetchImpl: HttpImpl = async (req) => {
       method: req.method ?? 'GET',
       headers: req.headers,
       body: req.body as BodyInit | undefined,
+      // 禁用浏览器 HTTP 缓存：GitHub API 默认返回 max-age=60，Chrome 扩展里缓存旧列表会导致 sha 过期触发 409 冲突，
+      // 也会让远程作废的图案解锁密钥在缓存期内仍可读到
+      cache: 'no-store',
       signal: ctl.signal,
     })
     const buf = new Uint8Array(await res.arrayBuffer())

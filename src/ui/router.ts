@@ -9,6 +9,7 @@ export const router = createRouter({
     { path: '/item/:id/history', component: () => import('./views/HistoryView.vue') },
     { path: '/edit/:id?', component: () => import('./views/EditView.vue') },
     { path: '/trash', component: () => import('./views/TrashView.vue') },
+    { path: '/same-account', component: () => import('./views/SameAccountView.vue') },
     { path: '/settings', component: () => import('./views/SettingsView.vue') },
     { path: '/settings/sync', component: () => import('./views/SyncView.vue') },
     { path: '/settings/password', component: () => import('./views/PasswordView.vue') },

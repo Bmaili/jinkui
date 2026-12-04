@@ -11,8 +11,10 @@
  * 这里不碰 chrome.* 之外的平台细节：Kv 由 background.ts 接到 chrome.storage，测试里用内存实现。
  */
 import { identityToRecipient } from 'age-encryption'
-import { fromBase64, toBase64 } from '../../src/core/bytes'
-import { VaultCipher, WrongPassphraseError, parseKeyInfo, unwrapIdentity, KEY_INFO, type KeyBundle } from '../../src/core/crypto'
+import { fromBase64, fromUtf8, toBase64, utf8 } from '../../src/core/bytes'
+import {
+  DEFAULT_WORK_FACTOR, VaultCipher, WrongPassphraseError, parseKeyInfo, unwrapIdentity, KEY_INFO, type KeyBundle,
+} from '../../src/core/crypto'
 import { SlotStore, type RawStore } from '../../src/core/slots'
 import { SyncEngine, KeyMismatchError, NotInitializedError, type SyncHost, type SyncState } from '../../src/core/sync/engine'
 import { joinRemote, readJoinCode } from '../../src/core/sync/setup'
@@ -25,6 +27,11 @@ import {
 import { canonicalJson, type Item, type ItemContent } from '../../src/core/item'
 import { baseDomain, hostOf, matchItems } from '../../src/core/autofill'
 import { liveFolders } from '../../src/core/folders'
+import {
+  PATTERN_MESSAGES, PatternUnlockError, daysLeft, deviceIdOfShare, emptyPatternState, makeRecord, masterDue, parseRecord, patternCode, patternProblem,
+  prefetchShare, sealPattern, unlockByPattern, unlockSharePath, uploadShare, type PatternFailure, type PatternHost, type PatternState,
+} from '../../src/core/pattern'
+import { mergeSameAccountItems } from '../../src/core/sameAccount'
 import type { DeviceInfo } from '../../src/core/sync/deviceFile'
 import { configFrom, draftFrom } from '../../src/ui/backendDraft'
 import type { BackendConfig } from '../../src/store'
@@ -49,11 +56,22 @@ export const IDLE_OPTIONS = [60, 240, 480, 0] as const
 const defaultPrefs = (): ExtPrefs => ({ deviceId: '', deviceName: '', recipient: '', idleMin: 240, clipboardSec: 30 })
 
 const PREFS_KEY = 'prefs'
+const PATTERN_KEY = 'patternState'
 const S_IDENTITY = 'identity'
 const S_LAST_USED = 'lastUsed'
 const S_PENDING = 'pending'
 /** 待保存的登录最多留多久 */
 export const PENDING_TTL_MS = 10 * 60_000
+/** 云端图案密钥在内存里最多留多久 */
+const SHARE_TTL_MS = 60_000
+
+export interface PatternInfo {
+  on: boolean
+  due: boolean
+  daysLeft: number
+}
+
+export type PatternPrepareResult = { ok: true } | { ok: false; reason: PatternFailure; message: string }
 
 export function makeRemote(cfg: BackendConfig): RemoteStore {
   return cfg.type === 'github' ? new GitHubStore(cfg.github) : new OssStore(cfg.oss)
@@ -89,6 +107,8 @@ export interface SyncStatus {
   errorKind: '' | 'network' | 'auth' | 'key' | 'missing' | 'format' | 'other'
   pending: boolean
   devices: DeviceInfo[]
+  /** 云端开了图案解锁的设备 ID */
+  patternDevices: string[]
 }
 
 interface LocalVaultFile {
@@ -103,7 +123,7 @@ export class VaultService {
   phase: 'loading' | 'setup' | 'locked' | 'unlocked' = 'loading'
   vault: VaultState = emptyVault()
   backend: BackendConfig | null = null
-  sync: SyncStatus = { running: false, last: 0, error: '', errorKind: '', pending: false, devices: [] }
+  sync: SyncStatus = { running: false, last: 0, error: '', errorKind: '', pending: false, devices: [], patternDevices: [] }
 
   private keys: Pick<KeyBundle, 'identity' | 'recipient'> | null = null
   private cipher: VaultCipher | null = null
@@ -112,11 +132,14 @@ export class VaultService {
   private inflight: Promise<boolean> | null = null
   private editSeq = 0
   private loaded: Promise<void> | null = null
+  private shareFetch: Promise<string> | null = null
+  private shareFetchAt = 0
+  private patternRevokedNotice = false
 
   constructor(
     private local: Kv,
     private session: Kv,
-    private opts: { now?: () => number; remote?: (cfg: BackendConfig) => RemoteStore } = {},
+    private opts: { now?: () => number; remote?: (cfg: BackendConfig) => RemoteStore; workFactor?: number } = {},
   ) {
     const raw: RawStore = {
       read: async (p) => {
@@ -135,6 +158,10 @@ export class VaultService {
 
   private remote(cfg: BackendConfig) {
     return this.opts.remote?.(cfg) ?? makeRemote(cfg)
+  }
+
+  private workFactor() {
+    return this.opts.workFactor ?? DEFAULT_WORK_FACTOR
   }
 
   // ---------- 启动 ----------
@@ -198,6 +225,7 @@ export class VaultService {
     if (!wrapped) throw new Error('还没有加入保险库')
     const k = await unwrapIdentity(wrapped, passphrase)
     if (k.recipient !== this.prefs.recipient) throw new Error('这把密钥不属于本机的保险库')
+    await this.touchMaster()
     await this.unlockWith(k)
   }
 
@@ -223,6 +251,7 @@ export class VaultService {
     const sb = await this.files.read('syncstate')
     this.keys = k
     this.cipher = cipher
+    this.shareFetch = null
     this.backend = cb ? (await cipher.decryptJson<{ backend: BackendConfig | null }>(cb)).backend : null
     this.syncState = sb ? await cipher.decryptJson<SyncState>(sb) : null
     this.vault = gcTombstones(v)
@@ -239,6 +268,7 @@ export class VaultService {
     this.cipher = null
     this.syncState = null
     this.engine = null
+    this.shareFetch = null
     this.vault = emptyVault()
     if (this.phase === 'unlocked') this.phase = 'locked'
   }
@@ -265,11 +295,168 @@ export class VaultService {
   /** 抹掉本机数据（云端不动） */
   async wipe(): Promise<void> {
     await this.lock()
-    for (const n of ['identity', 'vault', 'config', 'syncstate']) await this.files.remove(n)
+    for (const n of ['identity', 'vault', 'config', 'syncstate', 'pattern']) await this.files.remove(n)
     await this.local.remove(PREFS_KEY)
+    await this.local.remove(PATTERN_KEY)
     this.prefs = defaultPrefs()
     this.backend = null
+    this.patternRevokedNotice = false
     this.phase = 'setup'
+  }
+
+  // ---------- 图案解锁（规格 6.4、9） ----------
+
+  private async readPatternState(): Promise<PatternState> {
+    try {
+      const raw = await this.local.get(PATTERN_KEY)
+      if (raw) {
+        const v = JSON.parse(raw) as Partial<PatternState>
+        const d = emptyPatternState()
+        return {
+          on: typeof v.on === 'boolean' ? v.on : d.on,
+          fails: typeof v.fails === 'number' ? v.fails : d.fails,
+          masterAt: typeof v.masterAt === 'number' ? v.masterAt : d.masterAt,
+          enabledAt: typeof v.enabledAt === 'number' ? v.enabledAt : d.enabledAt,
+        }
+      }
+    } catch { /* 坏了就当没开 */ }
+    return emptyPatternState()
+  }
+
+  private async writePatternState(st: PatternState): Promise<void> {
+    await this.local.set(PATTERN_KEY, JSON.stringify(st))
+  }
+
+  async patternInfo(): Promise<PatternInfo> {
+    await this.ready()
+    const st = await this.readPatternState()
+    const now = this.now()
+    return {
+      on: st.on,
+      due: st.on && masterDue(st, now),
+      daysLeft: st.on ? daysLeft(st, now) : 0,
+    }
+  }
+
+  consumePatternRevoked(): boolean {
+    const v = this.patternRevokedNotice
+    this.patternRevokedNotice = false
+    return v
+  }
+
+  private async touchMaster(): Promise<void> {
+    const st = await this.readPatternState()
+    if (!st.on) return
+    await this.writePatternState({ ...st, masterAt: this.now() })
+  }
+
+  private async disablePatternLocal(): Promise<void> {
+    await this.files.remove('pattern')
+    await this.writePatternState(emptyPatternState())
+    this.shareFetch = null
+  }
+
+  private async readPatternRecord() {
+    const b = await this.files.read('pattern')
+    if (!b) return null
+    return parseRecord(fromUtf8(b))
+  }
+
+  private patternHost(): PatternHost {
+    return {
+      deviceId: this.prefs.deviceId,
+      readState: () => this.readPatternState(),
+      writeState: (s) => this.writePatternState(s),
+      readRecord: () => this.readPatternRecord(),
+      remote: (b) => this.remote(b as BackendConfig),
+      disable: () => this.disablePatternLocal(),
+      now: () => this.now(),
+    }
+  }
+
+  private freshShare(): Promise<string> | null {
+    if (this.shareFetch && this.now() - this.shareFetchAt > SHARE_TTL_MS) this.shareFetch = null
+    return this.shareFetch
+  }
+
+  /** 锁屏出现时预取云端密钥，返回图案是否可用 */
+  async preparePattern(): Promise<PatternPrepareResult> {
+    await this.ready()
+    const info = await this.patternInfo()
+    if (!info.on) return { ok: false, reason: 'off', message: PATTERN_MESSAGES.off }
+    if (info.due) return { ok: false, reason: 'expired', message: PATTERN_MESSAGES.expired }
+    if (!this.freshShare()) {
+      const p = prefetchShare(this.patternHost())
+      this.shareFetch = p
+      this.shareFetchAt = this.now()
+      p.catch((e) => {
+        if (this.shareFetch === p && (e as PatternUnlockError).reason === 'offline') this.shareFetch = null
+      })
+    }
+    try {
+      await this.shareFetch
+      return { ok: true }
+    } catch (e) {
+      if (e instanceof PatternUnlockError) return { ok: false, reason: e.reason, message: e.message }
+      return { ok: false, reason: 'broken', message: (e as Error).message }
+    }
+  }
+
+  /** 画图案解锁；失败抛出 PatternUnlockError（reason 为 'wrong' 时可继续重试） */
+  async unlockWithPattern(seq: readonly number[]): Promise<void> {
+    await this.ready()
+    if (this.phase === 'setup') throw new Error('还没有加入保险库')
+    let secret: string
+    try {
+      secret = await (this.freshShare() ?? prefetchShare(this.patternHost()))
+    } catch (e) {
+      this.shareFetch = null
+      throw e
+    }
+    const identity = await unlockByPattern(this.patternHost(), seq, secret)
+    this.shareFetch = null
+    const recipient = await identityToRecipient(identity)
+    if (recipient !== this.prefs.recipient) throw new Error('这把密钥不属于本机的保险库')
+    await this.unlockWith({ identity, recipient })
+  }
+
+  /** 开启（或重新设置）图案解锁：先核对主密码，上传云端随机密钥，再写本机记录 */
+  async enablePattern(passphrase: string, seq: readonly number[]): Promise<void> {
+    await this.ready()
+    if (this.phase !== 'unlocked' || !this.keys) throw new Error('已上锁')
+    if (!this.backend) throw new Error('图案解锁要先开启同步')
+    const problem = patternProblem(seq)
+    if (problem) throw new Error(problem)
+    if (!(await this.verifyPassphrase(passphrase))) throw new WrongPassphraseError()
+    const backend = this.backend
+    const secret = await uploadShare(this.remote(backend), this.prefs.deviceId)
+    const inner = await sealPattern(this.keys.identity, patternCode(seq), secret, this.workFactor())
+    await this.files.write('pattern', utf8(JSON.stringify(makeRecord(this.prefs.deviceId, inner, backend))))
+    const now = this.now()
+    await this.writePatternState({ on: true, fails: 0, masterAt: now, enabledAt: now })
+    this.shareFetch = null
+    this.patternRevokedNotice = false
+    if (!this.sync.patternDevices.includes(this.prefs.deviceId)) {
+      this.sync.patternDevices = [...this.sync.patternDevices, this.prefs.deviceId]
+    }
+  }
+
+  /** 关闭本机图案解锁：同时删除本机记录和云端密钥 */
+  async disablePattern(): Promise<void> {
+    await this.ready()
+    if (this.backend) await this.remote(this.backend).remove(unlockSharePath(this.prefs.deviceId)).catch(() => {})
+    this.sync.patternDevices = this.sync.patternDevices.filter((d) => d !== this.prefs.deviceId)
+    await this.disablePatternLocal()
+  }
+
+  private async checkPatternShare(paths: string[], startedAt: number): Promise<void> {
+    this.sync.patternDevices = paths.map(deviceIdOfShare).filter((d): d is string => !!d)
+    const st = await this.readPatternState()
+    if (!st.on || st.enabledAt >= startedAt) return
+    if (!paths.includes(unlockSharePath(this.prefs.deviceId))) {
+      await this.disablePatternLocal()
+      this.patternRevokedNotice = true
+    }
   }
 
   // ---------- 条目 ----------
@@ -329,6 +516,18 @@ export class VaultService {
     }, this.ctx())
     await this.commit(r.state)
     return r.id
+  }
+
+  /** 合并同账号同密码条目：把网址、app 包名等汇总到主条目，其余移入最近删除 */
+  async mergeSameAccount(keepId: string, mergeIds: readonly string[]): Promise<number> {
+    await this.ready()
+    if (this.phase !== 'unlocked') throw new Error('已上锁')
+    const r = mergeSameAccountItems(this.vault, keepId, mergeIds, this.ctx())
+    if (r.merged) {
+      await this.commit(r.state)
+      void this.syncNow()
+    }
+    return r.merged
   }
 
   // ---------- 登录后保存 ----------
@@ -446,13 +645,15 @@ export class VaultService {
     const backend = this.backend!
     const eng = this.engine!
     const seq = this.editSeq
+    const startedAt = this.now()
     this.sync.running = true
     try {
-      await eng.sync(this.remote(backend))
+      const r = await eng.sync(this.remote(backend))
       if (this.engine !== eng) return false
       this.sync = {
         ...this.sync, last: this.now(), error: '', errorKind: '', devices: Object.values(this.syncState?.devices ?? {}),
       }
+      await this.checkPatternShare(r.paths, startedAt)
       if (this.editSeq === seq && this.sync.pending) {
         this.sync.pending = false
         await this.persistVault()

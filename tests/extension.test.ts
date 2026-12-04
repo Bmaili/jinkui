@@ -3,8 +3,10 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createKeys } from '../src/core/crypto'
-import { MemoryRemote } from '../src/core/sync/remote'
+import { MemoryRemote, RemoteError } from '../src/core/sync/remote'
 import { initRemote, makeJoinCode } from '../src/core/sync/setup'
+import { MASTER_EVERY_DAYS, PATTERN_MAX_FAILS, PatternUnlockError, unlockSharePath } from '../src/core/pattern'
+import { findSameAccountGroups } from '../src/core/sameAccount'
 import { VaultService, PENDING_TTL_MS, type Kv } from '../extension/src/service'
 import { PASS, T0, TestDevice, WF } from './helpers'
 
@@ -44,7 +46,7 @@ beforeEach(async () => {
   clock = T0 + 86_400_000
 })
 
-const make = () => new VaultService(local, session, { now: () => clock, remote: () => remote })
+const make = () => new VaultService(local, session, { now: () => clock, remote: () => remote, workFactor: WF })
 
 async function joined() {
   const s = make()
@@ -180,5 +182,142 @@ describe('扩展：推荐', () => {
     expect(s.suggest('https://github.com/login').map((i) => i.title)).toEqual(['GitHub'])
     expect(s.suggest('https://buy.taobao.com/x').map((i) => i.title)).toEqual(['淘宝'])
     expect(s.suggest('chrome://extensions')).toEqual([])
+  })
+})
+
+describe('扩展：图案解锁', () => {
+  const L = [0, 3, 6, 7, 8]
+  const WRONG = [0, 1, 2, 5, 8]
+  const DAY = 86_400_000
+
+  it('开启图案解锁、预取云端密钥、画错计数、画对解开，本地不存明文密钥', async () => {
+    const s = await joined()
+    await expect(s.enablePattern('wrong-pass', L)).rejects.toThrow(/主密码不对/)
+    await s.enablePattern(PASS, L)
+
+    expect(remote.files.has(unlockSharePath(s.prefs.deviceId))).toBe(true)
+    expect(await s.patternInfo()).toEqual({ on: true, due: false, daysLeft: MASTER_EVERY_DAYS })
+    // 本地存储里依然找不到明文密码和保险库私钥
+    const dump = [...local.m.values()].join('\n')
+    expect(dump).not.toContain('gh-pass')
+    expect(dump).not.toContain('AGE-SECRET-KEY')
+
+    // 上锁并模拟 service worker 重启
+    await s.lock()
+    const fresh = make()
+    await fresh.ready()
+    expect(fresh.phase).toBe('locked')
+    expect(await fresh.preparePattern()).toEqual({ ok: true })
+
+    // 画错 1 次
+    const err = (await fresh.unlockWithPattern(WRONG).catch((e: unknown) => e)) as PatternUnlockError
+    expect(err).toBeInstanceOf(PatternUnlockError)
+    expect(err.reason).toBe('wrong')
+    expect(err.remaining).toBe(PATTERN_MAX_FAILS - 1)
+
+    // 画对解开
+    await fresh.unlockWithPattern(L)
+    expect(fresh.phase).toBe('unlocked')
+    expect(fresh.items()).toHaveLength(2)
+  })
+
+  it('连续画错 5 次自动作废，只能用主密码', async () => {
+    const s = await joined()
+    await s.enablePattern(PASS, L)
+    await s.lock()
+    for (let i = 0; i < PATTERN_MAX_FAILS - 1; i++) {
+      const e = (await s.unlockWithPattern(WRONG).catch((x: unknown) => x)) as PatternUnlockError
+      expect(e.reason).toBe('wrong')
+    }
+    const last = (await s.unlockWithPattern(WRONG).catch((x: unknown) => x)) as PatternUnlockError
+    expect(last.reason).toBe('locked-out')
+    expect((await s.patternInfo()).on).toBe(false)
+    await s.unlock(PASS)
+    expect(s.phase).toBe('unlocked')
+  })
+
+  it('超过 30 天到期要求主密码；用主密码解锁后自动续期；断网不算画错', async () => {
+    const s = await joined()
+    await s.enablePattern(PASS, L)
+    await s.lock()
+
+    // 断网
+    remote.failOn = () => new RemoteError('断网了')
+    expect((await s.preparePattern())).toMatchObject({ ok: false, reason: 'offline' })
+    remote.failOn = null
+
+    // 超过 30 天
+    clock += (MASTER_EVERY_DAYS + 1) * DAY
+    expect(await s.patternInfo()).toEqual({ on: true, due: true, daysLeft: 0 })
+    expect(await s.preparePattern()).toMatchObject({ ok: false, reason: 'expired' })
+
+    // 主密码解锁续期
+    await s.unlock(PASS)
+    expect(await s.patternInfo()).toEqual({ on: true, due: false, daysLeft: MASTER_EVERY_DAYS })
+    await s.lock()
+    await s.unlockWithPattern(L)
+    expect(s.phase).toBe('unlocked')
+  })
+
+  it('手机作废云端密钥后：锁屏直接作废，解锁态同步也检测到并关闭本机图案', async () => {
+    const s = await joined()
+    await s.enablePattern(PASS, L)
+    const sharePath = unlockSharePath(s.prefs.deviceId)
+    clock += 1000
+    await remote.remove(sharePath)
+
+    // 已解锁态同步检测到云端密钥没了
+    await s.syncNow()
+    expect((await s.patternInfo()).on).toBe(false)
+    expect(s.consumePatternRevoked()).toBe(true)
+    expect(s.consumePatternRevoked()).toBe(false)
+
+    // 重新开启后上锁，再由另一台设备作废
+    await s.enablePattern(PASS, L)
+    await s.lock()
+    await remote.remove(sharePath)
+    expect(await s.preparePattern()).toMatchObject({ ok: false, reason: 'revoked' })
+    expect((await s.patternInfo()).on).toBe(false)
+  })
+
+  it('关闭图案解锁会删掉云端密钥和本机数据；抹掉本机数据清空全部本地键', async () => {
+    const s = await joined()
+    await s.enablePattern(PASS, L)
+    const sharePath = unlockSharePath(s.prefs.deviceId)
+    await s.disablePattern()
+    expect(remote.files.has(sharePath)).toBe(false)
+    expect((await s.patternInfo()).on).toBe(false)
+
+    await s.enablePattern(PASS, L)
+    await s.wipe()
+    expect([...local.m.keys()]).toEqual([])
+  })
+})
+
+describe('扩展：识别并合并同账号密码差异条目', () => {
+  it('合并同账号同密码但网址和包名不同的条目，并同步回手机', async () => {
+    phone.add({ type: 'login', title: '天猫', username: 'tb', password: 'tb-pass', urls: ['https://www.tmall.com'], apps: ['com.tmall.wireless'] })
+    await phone.sync(remote)
+
+    const s = await joined()
+    const groups = findSameAccountGroups(s.items(), s.vault)
+    expect(groups).toHaveLength(1)
+    expect(groups[0].hosts).toEqual(['taobao.com', 'tmall.com'])
+    expect(groups[0].apps).toEqual(['com.tmall.wireless'])
+
+    const keep = groups[0].items.find((i) => i.title === '淘宝')!
+    const other = groups[0].items.find((i) => i.title === '天猫')!
+    const merged = await s.mergeSameAccount(keep.id, [other.id])
+    expect(merged).toBe(1)
+    await s.syncNow()
+
+    expect(findSameAccountGroups(s.items(), s.vault)).toEqual([])
+    expect(s.suggest('https://tmall.com').map((i) => i.id)).toEqual([keep.id])
+    expect(s.item(keep.id)?.apps).toEqual(['com.tmall.wireless'])
+
+    await phone.sync(remote)
+    expect(phone.state.items[keep.id].urls).toEqual(['https://www.taobao.com', 'https://www.tmall.com'])
+    expect(phone.state.items[keep.id].apps).toEqual(['com.tmall.wireless'])
+    expect(phone.state.items[other.id].deleted).toBe(true)
   })
 })

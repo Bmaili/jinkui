@@ -9,7 +9,7 @@ export async function serveDist(dir = 'dist'): Promise<{ url: string; close: () 
   const server = http.createServer(async (req, res) => {
     const path = normalize(decodeURIComponent(new URL(req.url!, 'http://x').pathname)).replace(/^(\.\.[/\\])+/, '')
     try {
-      const file = join(dir, path === '/' ? 'index.html' : path)
+      const file = join(dir, path === '/' || path === '\\' ? 'index.html' : path)
       const body = await readFile(file)
       res.writeHead(200, { 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream' }).end(body)
     } catch {

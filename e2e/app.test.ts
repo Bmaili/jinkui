@@ -1007,6 +1007,7 @@ describe('金匮 1.0.8：条目图标、自动填充按目录筛选', () => {
     await t.waitForSelector('text=图案解锁')
     await t.click('[aria-label="图案解锁"]')
     await t.waitForSelector('.sheet .pad')
+    await t.waitForTimeout(100)
     await drawPattern(t, [0, 1, 2], '.sheet .pad')
     await t.waitForSelector('.sheet >> text=至少连 4 个点，请重画')
     await t.waitForTimeout(800)
@@ -1092,6 +1093,39 @@ describe('金匮 1.0.8：条目图标、自动填充按目录筛选', () => {
     await t.goto(`${site.url}#/settings`)
     await t.waitForSelector('text=没有指纹的平板用')
     await t.close()
+  })
+
+  it('相同账号密码：识别不同一级域名和 app 的同账号条目并合并', async () => {
+    for (const [title, url] of [['淘宝', 'https://www.taobao.com'], ['天猫', 'https://www.tmall.com'], ['1688', 'https://1688.com']] as const) {
+      await a.goto(a.url().replace(/#.*$/, '#/edit'))
+      await a.fill('#e-title', title)
+      await a.fill('#e-user', 'same@example.com')
+      await a.fill('#e-pw', 'shared-pw-999')
+      await a.fill('[aria-label="网址 1"]', url)
+      await a.click('.save')
+      await a.waitForSelector('text=历史版本')
+    }
+    await a.goto(`${site.url}#/settings`)
+    await a.waitForSelector('text=发现 1 组账号密码相同')
+    await a.click('text=相同账号密码')
+    await a.waitForSelector('text=same@example.com')
+    await shot(a, 'same-account')
+    await a.emulateMedia({ colorScheme: 'dark' })
+    await shot(a, 'same-account-dark')
+    await a.emulateMedia({ colorScheme: 'light' })
+
+    // 取消勾选 1688，只合并淘宝和天猫
+    await a.click('[aria-label="勾选“1688”参与合并"]')
+    await a.click('button:has-text("合并这 2 条")')
+    await a.click('.dlg .btns >> text=合并')
+    await a.waitForSelector('text=已合并到')
+    // 合并后还剩“淘宝（含 taobao + tmall）”和“1688”构成 2 条差异组，再把它们也合并
+    await a.waitForSelector('text=合并这 2 条')
+    await a.click('button:has-text("合并这 2 条")')
+    await a.click('.dlg .btns >> text=合并')
+    await a.waitForSelector('text=没有发现账号密码相同但网站或 app 不同的条目')
+    await home(a)
+    await waitSynced(a)
   })
 })
 

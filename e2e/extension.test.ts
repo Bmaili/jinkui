@@ -14,6 +14,7 @@ import { VaultCipher, createKeys } from '../src/core/crypto'
 import { initRemote, makeJoinCode } from '../src/core/sync/setup'
 import { SyncEngine, type SyncState } from '../src/core/sync/engine'
 import { createItem, emptyVault, mergeVaults, type VaultState } from '../src/core/vault'
+import type { ItemContent } from '../src/core/item'
 
 const OUT = 'e2e/out'
 const DIST = resolve('extension/dist')
@@ -26,7 +27,7 @@ let site: { port: number; close: () => Promise<void> }
 let ctx: BrowserContext
 let pop: Page
 let code: string
-let phone: { state: VaultState; sync: () => Promise<unknown> }
+let phone: { state: VaultState; add: (c: ItemContent) => void; sync: () => Promise<unknown> }
 
 /** 一个有登录表单的本地网站；里面嵌了一个别的网站（localhost）的框架，也有密码框 */
 async function startSite() {
@@ -76,7 +77,11 @@ run('电脑端扩展', () => {
       loadSyncState: async () => ss,
       saveSyncState: async (_id, s) => void (ss = s),
     })
-    phone = { get state() { return state }, sync: () => engine.sync(remote) }
+    phone = {
+      get state() { return state },
+      add: (c: ItemContent) => void (state = createItem(state, c, { device: 'phone' }).state),
+      sync: () => engine.sync(remote),
+    }
     await phone.sync()
     code = await makeJoinCode(backend, PASS, WF)
 
@@ -207,5 +212,99 @@ run('电脑端扩展', () => {
     await pop.fill('[aria-label="主密码"]', PASS)
     await pop.click('button:has-text("解锁")')
     await pop.waitForSelector('.entry:has-text("示例网站")', { timeout: 30000 })
+  })
+
+  async function drawPattern(p: Page, seq: number[], pad = 'svg.pad') {
+    const box = (await p.locator(pad).boundingBox())!
+    const pt = (i: number) => ({ x: box.x + (box.width * ((i % 3) * 100 + 50)) / 300, y: box.y + (box.height * (Math.floor(i / 3) * 100 + 50)) / 300 })
+    await p.mouse.move(pt(seq[0]).x, pt(seq[0]).y)
+    await p.mouse.down()
+    for (const i of seq.slice(1)) await p.mouse.move(pt(i).x, pt(i).y, { steps: 5 })
+    await p.mouse.up()
+  }
+
+  it('扩展图案解锁：开启、画错计数、画对解开；云端作废后自动回落主密码', async () => {
+    const L = [0, 3, 6, 7, 8]
+    const WRONG = [0, 1, 2, 5, 8]
+    await pop.goto(`chrome-extension://${ID}/popup.html`)
+    await pop.waitForSelector('.entry')
+    await pop.click('[aria-label="设置"]')
+    await pop.waitForSelector('text=图案解锁')
+    await pop.click('[aria-label="图案解锁"]')
+    await pop.waitForSelector('svg.pad')
+    await drawPattern(pop, [0, 1, 2])
+    await pop.waitForSelector('text=至少连 4 个点，请重画')
+    await pop.waitForTimeout(800)
+    await drawPattern(pop, L)
+    await pop.waitForSelector('text=再画一遍确认')
+    await drawPattern(pop, L)
+    await pop.waitForSelector('text=电脑扩展没有手机的安全芯片')
+    await pop.fill('[aria-label="主密码"]', PASS)
+    await shot(pop, 'pattern-setup')
+    await pop.click('button:has-text("开启图案解锁")')
+    await pop.waitForSelector('text=天内要输一次主密码', { timeout: 30000 })
+    const sharePaths = [...gh.files.keys()].filter((x) => x.startsWith('keys/unlock/'))
+    expect(sharePaths).toHaveLength(1)
+
+    // 上锁后默认展示九宫格图案解锁
+    await pop.click('[aria-label="返回"]')
+    await pop.click('[aria-label="上锁"]')
+    await pop.waitForSelector('.pat-hint:text-is("画图案解锁")', { timeout: 30000 })
+    await shot(pop, 'lock-pattern')
+    await pop.emulateMedia({ colorScheme: 'dark' })
+    await shot(pop, 'lock-pattern-dark')
+    await pop.emulateMedia({ colorScheme: 'light' })
+
+    // 画错一次
+    await drawPattern(pop, WRONG)
+    await pop.waitForSelector('text=图案不对，还可以再试 4 次', { timeout: 30000 })
+    await pop.waitForTimeout(800)
+    // 画对解锁
+    await drawPattern(pop, L)
+    await pop.waitForSelector('.entry:has-text("示例网站")', { timeout: 30000 })
+
+    // 另一台设备删除云端解锁密钥（作废图案）
+    for (const p of sharePaths) gh.files.delete(p)
+    await pop.click('[aria-label="上锁"]')
+    await pop.waitForSelector('text=图案解锁已在别的设备上作废', { timeout: 30000 })
+    await pop.fill('[aria-label="主密码"]', PASS)
+    await pop.click('button:has-text("解锁")')
+    await pop.waitForSelector('.entry:has-text("示例网站")', { timeout: 30000 })
+  })
+
+  it('相同账号密码：识别不同域名和 app 包名的条目并合并，同步回手机', async () => {
+    // 通过手机同步端写入 3 条相同账号密码但域名/包名不同的条目
+    phone.add({ type: 'login', title: '淘宝', username: 'shopper@example.com', password: 'same-password-1', urls: ['https://www.taobao.com'], apps: ['com.taobao.taobao'] })
+    phone.add({ type: 'login', title: '天猫', username: 'shopper@example.com', password: 'same-password-1', urls: ['https://www.tmall.com'], apps: ['com.tmall.wireless'] })
+    phone.add({ type: 'login', title: '1688', username: 'shopper@example.com', password: 'same-password-1', urls: ['https://1688.com'] })
+    await phone.sync()
+
+    expect(await send({ t: 'sync' })).toEqual({ ok: true })
+    await pop.goto(`chrome-extension://${ID}/popup.html`)
+    await pop.waitForSelector('[aria-label="相同账号密码"]', { timeout: 30000 })
+    await pop.click('[aria-label="相同账号密码"]')
+    await pop.waitForSelector('text=shopper@example.com')
+    await pop.waitForSelector('text=com.tmall.wireless')
+    await shot(pop, 'same')
+    await pop.emulateMedia({ colorScheme: 'dark' })
+    await shot(pop, 'same-dark')
+    await pop.emulateMedia({ colorScheme: 'light' })
+
+    await pop.click('button:has-text("合并这 3 条")')
+    await pop.click('button:has-text("确认合并")')
+    await pop.waitForSelector('text=没有发现账号密码相同但网站或 app 不同的条目', { timeout: 30000 })
+
+    // 回到列表看详情：网址和 app 包名都已合并
+    await pop.click('[aria-label="返回"]')
+    await pop.click('.entry .plain:has-text("淘宝")')
+    await pop.waitForSelector('text=tmall.com')
+    await pop.waitForSelector('text=com.tmall.wireless')
+
+    // 同步回云端，手机端也能拉到合并后的多域名与多包名
+    expect(await send({ t: 'sync' })).toEqual({ ok: true })
+    await phone.sync()
+    const taobao = Object.values(phone.state.items).find((i) => !i.deleted && i.title === '淘宝')!
+    expect(taobao.urls).toEqual(['https://www.taobao.com', 'https://www.tmall.com', 'https://1688.com'])
+    expect(taobao.apps).toEqual(['com.taobao.taobao', 'com.tmall.wireless'])
   })
 })

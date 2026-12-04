@@ -12,7 +12,8 @@ import {
 import { prefs } from '../../prefs'
 import { BIO_REASON } from '../../platform/vaultKey'
 import { importCsv } from '../../core/csv'
-import { trashedItems } from '../../core/vault'
+import { liveItems, trashedItems } from '../../core/vault'
+import { findSameAccountGroups } from '../../core/sameAccount'
 import { exportBackupFile, exportCsvFile } from '../../exporter'
 import { ask, promptText } from '../dialog'
 import { timeAgo } from '../format'
@@ -22,6 +23,7 @@ const router = useRouter()
 const fileInput = ref<HTMLInputElement | null>(null)
 const busy = ref('')
 const trashCount = computed(() => trashedItems(vault.value).length)
+const sameCount = computed(() => findSameAccountGroups(liveItems(vault.value), vault.value).length)
 const autofillSub = ref('')
 async function refreshAutofill() {
   const s = await autofill.status()
@@ -278,6 +280,12 @@ async function wipe() {
 
       <div class="group-title">数据</div>
       <div class="group">
+        <button class="row" @click="router.push('/same-account')">
+          <Icon name="link" />
+          <span class="grow">相同账号密码<span class="sub">{{ sameCount ? `发现 ${sameCount} 组账号密码相同、网站或 app 不同的条目` : '没有需要合并的重复账号' }}</span></span>
+          <span v-if="sameCount" class="val accent">{{ sameCount }}</span>
+          <Icon name="right" />
+        </button>
         <button class="row" @click="chooseCsv">
           <Icon name="upload" />
           <span class="grow">从 CSV 导入<span class="sub">Chrome、Edge、Bitwarden、KeePassXC 等导出的文件</span></span>
@@ -332,6 +340,7 @@ async function wipe() {
 <style scoped>
 .hint { margin: -4px 8px 0; line-height: 1.6; }
 .val { flex: none; color: var(--muted); font-size: 14px; }
+.val.accent { color: var(--accent); font-weight: 700; }
 .dot { display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: var(--danger); vertical-align: 2px; }
 .row > svg.danger { color: var(--danger); }
 </style>

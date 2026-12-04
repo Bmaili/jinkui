@@ -5,7 +5,10 @@
 import { VaultService, type Kv, type Pending } from './service'
 import { backendTitle } from './title'
 import { baseDomain, hostOf } from '../../src/core/autofill'
-import type { ContentMsg, FillMsg, ItemsReply, OffscreenMsg, PendingHereReply, PopupMsg, StateReply } from './messages'
+import { PatternUnlockError } from '../../src/core/pattern'
+import type {
+  ContentMsg, FillMsg, ItemsReply, MergeSameAccountReply, OffscreenMsg, PatternUnlockReply, PendingHereReply, PopupMsg, StateReply,
+} from './messages'
 
 const kv = (area: chrome.storage.Area): Kv => ({
   async get(k) {
@@ -97,6 +100,8 @@ async function onPopup(m: PopupMsg): Promise<unknown> {
       const r: StateReply = {
         phase: svc.phase,
         prefs: { deviceName: svc.prefs.deviceName, idleMin: svc.prefs.idleMin, clipboardSec: svc.prefs.clipboardSec },
+        pattern: await svc.patternInfo(),
+        patternRevoked: svc.consumePatternRevoked(),
         sync: svc.sync,
         backendTitle: backendTitle(svc.backend),
         suggested: svc.phase === 'unlocked' && m.url ? svc.suggest(m.url).map((i) => i.id) : [],
@@ -116,6 +121,25 @@ async function onPopup(m: PopupMsg): Promise<unknown> {
       return {}
     case 'unlock':
       await svc.unlock(m.pass)
+      return {}
+    case 'patternPrepare':
+      return await svc.preparePattern()
+    case 'patternUnlock': {
+      try {
+        await svc.unlockWithPattern(m.seq)
+        return { ok: true } satisfies PatternUnlockReply
+      } catch (e) {
+        if (e instanceof PatternUnlockError) {
+          return { ok: false, reason: e.reason, message: e.message, remaining: e.remaining } satisfies PatternUnlockReply
+        }
+        return { ok: false, reason: 'other', message: (e as Error).message || '解锁失败' } satisfies PatternUnlockReply
+      }
+    }
+    case 'patternEnable':
+      await svc.enablePattern(m.pass, m.seq)
+      return {}
+    case 'patternDisable':
+      await svc.disablePattern()
       return {}
     case 'lock':
       await svc.lock()
@@ -140,6 +164,10 @@ async function onPopup(m: PopupMsg): Promise<unknown> {
       await svc.dropPending(m.tabId)
       await clearBadge(m.tabId, true)
       return {}
+    case 'mergeSameAccount': {
+      const merged = await svc.mergeSameAccount(m.keepId, m.mergeIds)
+      return { merged } satisfies MergeSameAccountReply
+    }
     case 'prefs':
       await svc.savePrefs(m.patch)
       return {}
@@ -196,7 +224,10 @@ async function onContent(m: ContentMsg, sender: chrome.runtime.MessageSender): P
   }
 }
 
-const POPUP_ONLY = new Set(['state', 'items', 'join', 'unlock', 'lock', 'sync', 'fill', 'fillPassword', 'copy', 'savePending', 'dropPending', 'prefs', 'wipe'])
+const POPUP_ONLY = new Set([
+  'state', 'items', 'join', 'unlock', 'patternPrepare', 'patternUnlock', 'patternEnable', 'patternDisable',
+  'lock', 'sync', 'fill', 'fillPassword', 'copy', 'savePending', 'dropPending', 'mergeSameAccount', 'prefs', 'wipe',
+])
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const m = msg as { t?: string; target?: string }

@@ -8,13 +8,18 @@
  */
 import type { Item } from '../../src/core/item'
 import type { Folder } from '../../src/core/folders'
-import type { ExtPrefs, Pending, SyncStatus } from './service'
+import type { PatternFailure } from '../../src/core/pattern'
+import type { ExtPrefs, PatternInfo, PatternPrepareResult, Pending, SyncStatus } from './service'
 
 export type PopupMsg =
   | { t: 'state'; tabId?: number; url?: string }
   | { t: 'items' }
   | { t: 'join'; code: string; pass: string; name: string }
   | { t: 'unlock'; pass: string }
+  | { t: 'patternPrepare' }
+  | { t: 'patternUnlock'; seq: number[] }
+  | { t: 'patternEnable'; pass: string; seq: number[] }
+  | { t: 'patternDisable' }
   | { t: 'lock' }
   | { t: 'sync' }
   | { t: 'fill'; tabId: number; url: string; id: string }
@@ -22,6 +27,7 @@ export type PopupMsg =
   | { t: 'copy'; text: string; secret: boolean }
   | { t: 'savePending'; tabId: number; mode: 'update' | 'new' }
   | { t: 'dropPending'; tabId: number }
+  | { t: 'mergeSameAccount'; keepId: string; mergeIds: string[] }
   | { t: 'prefs'; patch: Partial<Pick<ExtPrefs, 'idleMin' | 'clipboardSec' | 'deviceName'>> }
   | { t: 'wipe'; pass: string }
 
@@ -49,12 +55,24 @@ export interface ShowSaveMsg {
 export interface StateReply {
   phase: 'loading' | 'setup' | 'locked' | 'unlocked'
   prefs: Pick<ExtPrefs, 'deviceName' | 'idleMin' | 'clipboardSec'>
+  pattern: PatternInfo
+  patternRevoked: boolean
   sync: SyncStatus
   backendTitle: string
   /** 当前网页的推荐（条目ID） */
   suggested: string[]
   pending: Omit<Pending, 'password'> | null
   version: string
+}
+
+export type PatternPrepareReply = PatternPrepareResult
+
+export type PatternUnlockReply =
+  | { ok: true }
+  | { ok: false; reason: PatternFailure | 'other'; message: string; remaining?: number }
+
+export interface MergeSameAccountReply {
+  merged: number
 }
 
 export interface ItemsReply {

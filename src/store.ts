@@ -27,6 +27,7 @@ import {
   FORMAT, FormatTooNewError, createFolder, createItem, deleteFolder, deleteItem, emptyVault, gcTombstones, mergeVaults, moveFolder, parseVault,
   purgeItem, renameFolder, restoreItem, revertTo, setItemIcon, updateItem, type VaultState,
 } from './core/vault'
+import { mergeSameAccountItems } from './core/sameAccount'
 import { liveFolders } from './core/folders'
 import { fetchIcon, iconDue, iconHostAllowed, type IconEntry } from './core/icons'
 import { appIcons } from './platform/appIcons'
@@ -394,6 +395,13 @@ export async function purge(id: string): Promise<void> {
 
 export async function revert(id: string, rev: Rev): Promise<void> {
   await commit(revertTo(vault.value, id, rev, ctx()))
+}
+
+/** 合并同账号同密码条目：汇总 urls / apps 等到主条目，其余移入最近删除 */
+export async function mergeSameAccount(keepId: string, mergeIds: readonly string[]): Promise<number> {
+  const r = mergeSameAccountItems(vault.value, keepId, mergeIds, ctx())
+  if (r.merged) await commit(r.state)
+  return r.merged
 }
 
 /** 批量导入（CSV）。标题、用户名、密码、网址都相同的条目跳过；原来的分组按名字放进目录（没有就新建） */
